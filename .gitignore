@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.agents/
+skills-lock.json
+.env
+.env.*
+*.local
+.DS_Store
+Thumbs.db
