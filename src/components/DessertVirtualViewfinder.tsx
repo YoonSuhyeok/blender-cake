@@ -1,6 +1,7 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { Aperture, Grid3X3, RotateCcw, Sun, Video } from 'lucide-react';
-import { DessertCameraState } from '../dessertOptics';
+import { DESSERT_LIMITS, DessertCameraState } from '../dessertOptics';
+import { clamp } from '../optics';
 import { APERTURE_OPTIONS, ApertureValue, LENS_SPECS } from '../types';
 import { DessertThreeHandle, DessertThreeScene } from './DessertThreeScene';
 
@@ -13,6 +14,12 @@ interface DessertVirtualViewfinderProps {
   onUpdateCam: (patch: Partial<DessertCameraState>) => void;
   shutterFlashing: boolean;
 }
+
+const ORBIT_AZIMUTH_DEG_PER_PX = 0.3;
+const ORBIT_ELEV_DEG_PER_PX = 0.25;
+const PAN_M_PER_PX = 0.0009;
+const PINCH_CM_PER_PX = 0.45;
+const WHEEL_CM_PER_DELTA = 0.08;
 
 export const DessertVirtualViewfinder = forwardRef<
   DessertThreeHandle,
@@ -32,6 +39,22 @@ export const DessertVirtualViewfinder = forwardRef<
   ) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const threeRef = useRef<DessertThreeHandle | null>(null);
+    const camRef = useRef<DessertCameraState>(cam);
+    camRef.current = cam;
+    const onUpdateCamRef = useRef(onUpdateCam);
+    onUpdateCamRef.current = onUpdateCam;
+
+    // Multi-pointer gesture state:
+    // - 1-finger / left-drag: Orbit (azimuthDeg + angleDeg)
+    // - 2-finger pinch / mouse wheel: Distance (distanceCm)
+    // - 2-finger drag / Shift+drag / right-drag: Camera-local Pan (panOffset)
+    const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+    const lastCentroidRef = useRef<{ x: number; y: number } | null>(null);
+    const lastPinchDistRef = useRef<number | null>(null);
+    const isRightButtonRef = useRef<boolean>(false);
+    const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
+    const totalMovedRef = useRef<number>(0);
+
     const [focusBox, setFocusBox] = useState<{ x: number; y: number; key: number } | null>(null);
     const [activeTool, setActiveTool] = useState<'none' | 'ev' | 'aperture'>('none');
 
@@ -45,6 +68,7 @@ export const DessertVirtualViewfinder = forwardRef<
       Math.max(0, Math.min(90, cam.angleDeg - (cam.tiltOffsetDeg ?? 0)))
     );
     const isSweetAngle = effectiveAngleDeg >= 30 && effectiveAngleDeg <= 50;
+    const roundedAzimuth = Math.round(cam.azimuthDeg ?? 0);
 
     useEffect(() => {
       if (!focusBox) return;
@@ -52,24 +76,171 @@ export const DessertVirtualViewfinder = forwardRef<
       return () => window.clearTimeout(t);
     }, [focusBox]);
 
-    const handleTapFocus = (e: React.MouseEvent<HTMLDivElement>) => {
+    // Non-passive wheel listener on viewfinder to adjust distanceCm without scrolling the page
+    useEffect(() => {
+      const el = containerRef.current;
+      if (!el) return;
+
+      const handleWheel = (e: WheelEvent) => {
+        if ((e.target as HTMLElement).closest('button, input')) return;
+        e.preventDefault();
+        const current = camRef.current;
+        const nextDist = clamp(
+          current.distanceCm + e.deltaY * WHEEL_CM_PER_DELTA,
+          DESSERT_LIMITS.minDist,
+          DESSERT_LIMITS.maxDist
+        );
+        onUpdateCamRef.current({ distanceCm: nextDist });
+      };
+
+      el.addEventListener('wheel', handleWheel, { passive: false });
+      return () => el.removeEventListener('wheel', handleWheel);
+    }, []);
+
+    const getCentroidAndSpan = (map: Map<number, { x: number; y: number }>) => {
+      const pts = Array.from(map.values());
+      let sx = 0;
+      let sy = 0;
+      for (const p of pts) {
+        sx += p.x;
+        sy += p.y;
+      }
+      const n = Math.max(1, pts.length);
+      const centroid = { x: sx / n, y: sy / n };
+      const span =
+        pts.length >= 2
+          ? Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)
+          : null;
+      return { centroid, span };
+    };
+
+    const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
       if ((e.target as HTMLElement).closest('button, input')) return;
-      const rect = containerRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      setFocusBox({
-        x: e.clientX - rect.left,
-        y: e.clientY - rect.top,
-        key: Date.now(),
-      });
+      e.currentTarget.setPointerCapture(e.pointerId);
+
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const { centroid, span } = getCentroidAndSpan(pointersRef.current);
+      lastCentroidRef.current = centroid;
+      lastPinchDistRef.current = span;
+
+      if (pointersRef.current.size === 1) {
+        isRightButtonRef.current = e.button === 2;
+        pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
+        totalMovedRef.current = 0;
+      } else {
+        totalMovedRef.current = 999;
+      }
+    };
+
+    const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!pointersRef.current.has(e.pointerId)) return;
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      const { centroid, span } = getCentroidAndSpan(pointersRef.current);
+      const prevCentroid = lastCentroidRef.current;
+      const prevSpan = lastPinchDistRef.current;
+      lastCentroidRef.current = centroid;
+      lastPinchDistRef.current = span;
+      if (!prevCentroid) return;
+
+      const dx = centroid.x - prevCentroid.x;
+      const dy = centroid.y - prevCentroid.y;
+      totalMovedRef.current += Math.hypot(dx, dy);
+
+      const current = camRef.current;
+      const patch: Partial<DessertCameraState> = {};
+
+      // 2-finger pinch adjusts distanceCm smoothly
+      if (span !== null && prevSpan !== null) {
+        const dSpan = span - prevSpan;
+        if (Math.abs(dSpan) > 0.25) {
+          patch.distanceCm = clamp(
+            current.distanceCm - dSpan * PINCH_CM_PER_PX,
+            DESSERT_LIMITS.minDist,
+            DESSERT_LIMITS.maxDist
+          );
+        }
+      }
+
+      const isPanGesture =
+        pointersRef.current.size >= 2 || e.shiftKey || isRightButtonRef.current || (e.buttons & 2) !== 0;
+
+      if (isPanGesture) {
+        // Camera-local horizontal/vertical framing pan
+        const nextPanX = clamp(
+          (current.panOffset?.x ?? 0) - dx * PAN_M_PER_PX,
+          DESSERT_LIMITS.minPanX,
+          DESSERT_LIMITS.maxPanX
+        );
+        const nextPanY = clamp(
+          (current.panOffset?.y ?? 0) + dy * PAN_M_PER_PX,
+          DESSERT_LIMITS.minPanY,
+          DESSERT_LIMITS.maxPanY
+        );
+        patch.panOffset = { x: nextPanX, y: nextPanY };
+      } else {
+        // 1-finger / left-drag free 3D orbit (horizontal = azimuthDeg, vertical = angleDeg)
+        patch.azimuthDeg = clamp(
+          (current.azimuthDeg ?? 0) - dx * ORBIT_AZIMUTH_DEG_PER_PX,
+          DESSERT_LIMITS.minAzimuth,
+          DESSERT_LIMITS.maxAzimuth
+        );
+        patch.angleDeg = clamp(
+          current.angleDeg + dy * ORBIT_ELEV_DEG_PER_PX,
+          DESSERT_LIMITS.minAngle,
+          DESSERT_LIMITS.maxAngle
+        );
+      }
+
+      onUpdateCam(patch);
+    };
+
+    const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!pointersRef.current.has(e.pointerId)) return;
+      pointersRef.current.delete(e.pointerId);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore if already released
+      }
+
+      if (pointersRef.current.size > 0) {
+        const { centroid, span } = getCentroidAndSpan(pointersRef.current);
+        lastCentroidRef.current = centroid;
+        lastPinchDistRef.current = span;
+        return;
+      }
+
+      lastCentroidRef.current = null;
+      lastPinchDistRef.current = null;
+      const wasRightClick = isRightButtonRef.current;
+      isRightButtonRef.current = false;
+
+      // Tap-to-Focus on clean short tap (< 8px)
+      if (!wasRightClick && totalMovedRef.current < 8 && pointerDownPosRef.current) {
+        const rect = containerRef.current?.getBoundingClientRect();
+        if (rect) {
+          setFocusBox({
+            x: e.clientX - rect.left,
+            y: e.clientY - rect.top,
+            key: Date.now(),
+          });
+        }
+      }
+      pointerDownPosRef.current = null;
     };
 
     return (
       <div
         ref={containerRef}
-        onClick={handleTapFocus}
-        className="relative w-full h-full bg-black overflow-hidden select-none cursor-crosshair"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onContextMenu={(e) => e.preventDefault()}
+        className="relative w-full h-full bg-black overflow-hidden select-none touch-none cursor-grab active:cursor-grabbing"
       >
-        {/* True 3D Three.js Cafe & Strawberry Cake Scene */}
+        {/* True 3D Three.js Studio Diorama Scene */}
         <DessertThreeScene ref={threeRef} cam={cam} className="w-full h-full block" />
 
         {/* Lightweight SVG Overlay for Rule-of-Thirds Grid & Framing Guide */}
@@ -113,8 +284,8 @@ export const DessertVirtualViewfinder = forwardRef<
         </svg>
 
         {/* Top Camera Status Bar */}
-        <div className="absolute top-0 inset-x-0 flex items-center justify-between px-2.5 py-2 bg-gradient-to-b from-black/80 via-black/40 to-transparent">
-          <div className="flex items-center gap-1.5">
+        <div className="absolute top-0 inset-x-0 flex items-center justify-between px-2.5 py-2 bg-gradient-to-b from-black/75 via-black/35 to-transparent">
+          <div className="flex items-center gap-1">
             <span className="px-2 py-0.5 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-300 text-[11px] font-semibold">
               {lens.label} · {lens.mm}mm
             </span>
@@ -130,6 +301,11 @@ export const DessertVirtualViewfinder = forwardRef<
             <span className="px-1.5 py-0.5 rounded bg-zinc-900/75 text-zinc-300 text-[10px] font-mono">
               {Math.round(cam.distanceCm)}cm
             </span>
+            {roundedAzimuth !== 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-sky-500/25 border border-sky-400/40 text-sky-200 text-[10px] font-mono">
+                {roundedAzimuth < 0 ? `좌 ${Math.abs(roundedAzimuth)}°` : `우 ${roundedAzimuth}°`}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-1">

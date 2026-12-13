@@ -5,6 +5,28 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DessertCameraState } from '../dessertOptics';
 import { LENS_SPECS } from '../types';
 
+/**
+ * Clean Studio Diorama (Pre-vis / Architectural Model) configuration.
+ */
+export const DIORAMA_CONFIG = {
+  bgColor: '#EAE6DF',
+  exposure: 1.05,
+  fogNear: 4.5,
+  fogFar: 11,
+  envIntensity: 0.25,
+  keyColor: '#FFF2DC',
+  keyIntensity: 1.2,
+  hemiSkyColor: '#E6EEFF',
+  hemiGroundColor: '#C8B59E',
+  hemiIntensity: 0.35,
+  pendantColor: '#FFE0AD',
+  pendantIntensity: 0.8,
+  pendantDistance: 3.5,
+  pendantDecay: 2,
+  minRoughness: 0.78,
+  maxMetalness: 0.05,
+};
+
 export interface DessertThreeHandle {
   captureSnapshot: (overrideCam?: DessertCameraState) => string | null;
 }
@@ -14,55 +36,40 @@ interface DessertThreeSceneProps {
   className?: string;
 }
 
-/** Procedural warm Seongsu oak wood table texture with subtle afternoon sunbeam (sRGB) */
-function createWoodTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 512;
-  c.height = 512;
-  const ctx = c.getContext('2d')!;
+/** Unify loaded GLB meshes with diorama matte finish & shadow rules (transparent/Coffee_Cup excluded from castShadow) */
+function applyDioramaMaterials(root: THREE.Object3D): void {
+  root.traverse((node) => {
+    if (!(node instanceof THREE.Mesh)) return;
 
-  const baseGrad = ctx.createLinearGradient(0, 0, 512, 512);
-  baseGrad.addColorStop(0, '#9c734c');
-  baseGrad.addColorStop(0.5, '#865e3b');
-  baseGrad.addColorStop(1, '#714d2e');
-  ctx.fillStyle = baseGrad;
-  ctx.fillRect(0, 0, 512, 512);
+    const mats = Array.isArray(node.material) ? node.material : [node.material];
+    const isTransparent = mats.some(
+      (m) =>
+        (m instanceof THREE.MeshStandardMaterial || m instanceof THREE.MeshPhysicalMaterial) &&
+        (m.transparent || m.opacity < 1)
+    );
+    const isGlassCup = node.name === 'Coffee_Cup' || node.name.startsWith('Coffee_Cup');
+    const isBackWall = node.name.startsWith('Wall_');
 
-  for (let i = 0; i < 180; i++) {
-    const y = (i / 180) * 512;
-    const tone = i % 2 === 0 ? 'rgba(58, 34, 15, 0.13)' : 'rgba(205, 162, 118, 0.11)';
-    ctx.strokeStyle = tone;
-    ctx.lineWidth = 0.9 + (i % 3) * 0.7;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.bezierCurveTo(170, y + Math.sin(i * 0.35) * 6, 340, y - Math.cos(i * 0.25) * 6, 512, y);
-    ctx.stroke();
-  }
+    node.castShadow = !isBackWall && !isGlassCup && !isTransparent;
+    node.receiveShadow = true;
 
-  ctx.strokeStyle = 'rgba(42, 24, 10, 0.28)';
-  ctx.lineWidth = 1.6;
-  for (const py of [128, 256, 384]) {
-    ctx.beginPath();
-    ctx.moveTo(0, py);
-    ctx.lineTo(512, py);
-    ctx.stroke();
-  }
-
-  // Soft golden afternoon window sunbeam across the wood
-  const sunGrad = ctx.createLinearGradient(40, 0, 440, 512);
-  sunGrad.addColorStop(0.0, 'rgba(255, 243, 210, 0.0)');
-  sunGrad.addColorStop(0.35, 'rgba(255, 241, 200, 0.14)');
-  sunGrad.addColorStop(0.65, 'rgba(255, 236, 188, 0.08)');
-  sunGrad.addColorStop(1.0, 'rgba(255, 243, 210, 0.0)');
-  ctx.fillStyle = sunGrad;
-  ctx.fillRect(0, 0, 512, 512);
-
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(1.6, 1.4);
-  return tex;
+    for (const m of mats) {
+      if (m instanceof THREE.MeshStandardMaterial || m instanceof THREE.MeshPhysicalMaterial) {
+        if (!isTransparent) {
+          m.roughness = Math.max(m.roughness, DIORAMA_CONFIG.minRoughness);
+          m.metalness = Math.min(m.metalness, DIORAMA_CONFIG.maxMetalness);
+          if (m instanceof THREE.MeshPhysicalMaterial) {
+            m.clearcoat = 0;
+            m.clearcoatRoughness = 1;
+          }
+        } else {
+          m.transparent = true;
+          m.depthWrite = false;
+        }
+        m.needsUpdate = true;
+      }
+    }
+  });
 }
 
 function applyCameraFromState(
@@ -79,22 +86,33 @@ function applyCameraFromState(
   }
 
   const elevRad = (camState.angleDeg * Math.PI) / 180;
+  const azimuthRad = THREE.MathUtils.degToRad(camState.azimuthDeg ?? 0);
   const distM = camState.distanceCm / 100;
-  const offsetXM = camState.offsetXCm / 100;
-  const lookY = 0.042;
+  const targetY = 0.042;
 
-  const camX = offsetXM;
-  const camY = lookY + distM * Math.sin(elevRad);
-  const camZ = distM * Math.cos(elevRad);
+  // Project panOffset.x along camera's azimuth-rotated local right vector (cosA, 0, -sinA)
+  // so panning matches screen left/right even when orbiting ±80° from the side!
+  const localPanX = (camState.panOffset?.x ?? 0) + camState.offsetXCm / 100;
+  const localPanY = camState.panOffset?.y ?? 0;
+  const cosA = Math.cos(azimuthRad);
+  const sinA = Math.sin(azimuthRad);
+  const worldPanX = localPanX * cosA;
+  const worldPanZ = -localPanX * sinA;
+
+  const horiz = distM * Math.cos(elevRad);
+  const camX = horiz * sinA + worldPanX;
+  const camY = targetY + distM * Math.sin(elevRad) + localPanY;
+  const camZ = horiz * cosA + worldPanZ;
 
   camera.position.set(camX, camY, camZ);
-  camera.lookAt(offsetXM, lookY, 0);
+  camera.lookAt(worldPanX, targetY + localPanY, worldPanZ);
 
   if (camState.tiltOffsetDeg) {
     camera.rotateX((camState.tiltOffsetDeg * Math.PI) / 180);
   }
 
-  renderer.toneMappingExposure = Math.pow(2, camState.exposure * 0.45);
+  renderer.toneMappingExposure =
+    DIORAMA_CONFIG.exposure * Math.pow(2, camState.exposure * 0.45);
 }
 
 export const DessertThreeScene = forwardRef<DessertThreeHandle, DessertThreeSceneProps>(
@@ -115,9 +133,11 @@ export const DessertThreeScene = forwardRef<DessertThreeHandle, DessertThreeScen
         if (!ctx) return null;
         const { renderer, scene, camera } = ctx;
         const targetState = overrideCam ?? camRef.current;
+
         applyCameraFromState(camera, renderer, targetState);
         renderer.render(scene, camera);
         const url = renderer.domElement.toDataURL('image/jpeg', 0.92);
+
         if (overrideCam) {
           applyCameraFromState(camera, renderer, camRef.current);
           renderer.render(scene, camera);
@@ -134,131 +154,100 @@ export const DessertThreeScene = forwardRef<DessertThreeHandle, DessertThreeScen
       const width = Math.max(1, container.clientWidth);
       const height = Math.max(1, container.clientHeight);
 
-      // 1. WebGLRenderer (r187)
+      // 1. Renderer & Studio Diorama Background + Matching Fog
       const renderer = new THREE.WebGLRenderer({
         antialias: true,
         powerPreference: 'high-performance',
       });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
       renderer.setSize(width, height);
-      renderer.shadowMap.enabled = true;
-      renderer.shadowMap.type = THREE.PCFShadowMap;
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.0;
+      renderer.toneMappingExposure = DIORAMA_CONFIG.exposure;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
       container.innerHTML = '';
       container.appendChild(renderer.domElement);
 
-      // 2. Scene & RoomEnvironment IBL
       const scene = new THREE.Scene();
-      scene.background = new THREE.Color(0x2b2018);
+      scene.background = new THREE.Color(DIORAMA_CONFIG.bgColor);
+      scene.fog = new THREE.Fog(
+        DIORAMA_CONFIG.bgColor,
+        DIORAMA_CONFIG.fogNear,
+        DIORAMA_CONFIG.fogFar
+      );
 
+      // Built-in RoomEnvironment IBL (subtle studio bounce without excessive gloss)
       const pmrem = new THREE.PMREMGenerator(renderer);
       const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
       scene.environment = envRT.texture;
-      scene.environmentIntensity = 0.65;
+      scene.environmentIntensity = DIORAMA_CONFIG.envIntensity;
 
-      // 3. Camera
+      // 2. Camera
       const camera = new THREE.PerspectiveCamera(45, width / height, 0.02, 20);
 
-      // 4. Warm Golden-Hour Fujifilm Cafe Lighting Rig
-      const hemi = new THREE.HemisphereLight(0xfff6e5, 0x563c28, 0.9);
-      scene.add(hemi);
-
-      const sun = new THREE.DirectionalLight(0xffe5b8, 3.05);
-      sun.position.set(-0.85, 1.32, 0.72);
-      sun.castShadow = true;
-      sun.shadow.mapSize.set(2048, 2048);
-      sun.shadow.camera.near = 0.2;
-      sun.shadow.camera.far = 4.0;
-      sun.shadow.camera.left = -0.55;
-      sun.shadow.camera.right = 0.55;
-      sun.shadow.camera.top = 0.55;
-      sun.shadow.camera.bottom = -0.55;
-      sun.shadow.bias = -0.0004;
-      sun.shadow.normalBias = 0.012;
-      scene.add(sun);
-
-      const rim = new THREE.DirectionalLight(0xffcb8c, 0.95);
-      rim.position.set(0.9, 0.7, -0.95);
-      scene.add(rim);
-
-      const frontFill = new THREE.DirectionalLight(0xfff0df, 0.45);
-      frontFill.position.set(0.25, 0.55, 1.1);
-      scene.add(frontFill);
-
-      // 5. Photorealistic Seongsu Cafe Backdrop Plane
-      const texLoader = new THREE.TextureLoader();
-      const cafeBgTex = texLoader.load('/bg-cafe.jpg');
-      cafeBgTex.colorSpace = THREE.SRGBColorSpace;
-      const backdropMesh = new THREE.Mesh(
-        new THREE.PlaneGeometry(3.8, 2.15),
-        new THREE.MeshBasicMaterial({ map: cafeBgTex })
+      // 3. 3-Point Studio Lighting Rig (Inside-Room Diagonal Side-Backlight)
+      const fillLight = new THREE.HemisphereLight(
+        DIORAMA_CONFIG.hemiSkyColor,
+        DIORAMA_CONFIG.hemiGroundColor,
+        DIORAMA_CONFIG.hemiIntensity
       );
-      backdropMesh.position.set(0, 0.52, -1.65);
-      scene.add(backdropMesh);
+      scene.add(fillLight);
 
-      // 6. Warm Oak Cafe Tabletop (y = 0)
-      const woodTex = createWoodTexture();
-      const tableMat = new THREE.MeshStandardMaterial({
-        map: woodTex,
-        roughness: 0.56,
-        metalness: 0.02,
-      });
-      const table = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.036, 0.78), tableMat);
-      table.position.set(0, -0.018, -0.06);
-      table.receiveShadow = true;
-      scene.add(table);
+      const keyLight = new THREE.DirectionalLight(
+        DIORAMA_CONFIG.keyColor,
+        DIORAMA_CONFIG.keyIntensity
+      );
+      keyLight.position.set(2.2, 2.8, -1.2);
+      keyLight.target.position.set(0, 0, 0);
+      keyLight.castShadow = true;
+      keyLight.shadow.mapSize.set(2048, 2048);
+      keyLight.shadow.camera.near = 0.5;
+      keyLight.shadow.camera.far = 10;
+      keyLight.shadow.camera.left = -1.6;
+      keyLight.shadow.camera.right = 1.6;
+      keyLight.shadow.camera.top = 1.6;
+      keyLight.shadow.camera.bottom = -1.6;
+      keyLight.shadow.bias = -0.0003;
+      keyLight.shadow.normalBias = 0.02;
+      keyLight.shadow.radius = 3;
+      scene.add(keyLight);
+      scene.add(keyLight.target);
 
-      // 7. Load Blender-sculpted GLB Dessert Scene (/models/dessert_scene.glb)
+      // Accent Light: warm glow from background pendant lamp (no shadow)
+      const accentLight = new THREE.PointLight(
+        DIORAMA_CONFIG.pendantColor,
+        DIORAMA_CONFIG.pendantIntensity,
+        DIORAMA_CONFIG.pendantDistance,
+        DIORAMA_CONFIG.pendantDecay
+      );
+      accentLight.position.set(0.55, 1.35, -2.15);
+      accentLight.castShadow = false;
+      scene.add(accentLight);
+
+      // 4. Load full 4-layer cafe_table_diorama.glb (Table, Cake, Clutter, Chairs, Plant, Window Wall)
       const loader = new GLTFLoader();
-      let loadedRoot: THREE.Object3D | null = null;
-
       loader
-        .loadAsync('/models/dessert_scene.glb?v=5')
+        .loadAsync('/models/cafe_table_diorama.glb')
         .then((gltf) => {
           if (disposed) return;
-          loadedRoot = gltf.scene;
-          loadedRoot.traverse((node) => {
-            if (node instanceof THREE.Mesh) {
-              const mats = Array.isArray(node.material) ? node.material : [node.material];
-              const isTransparent = mats.some(
-                (m) =>
-                  (m instanceof THREE.MeshStandardMaterial ||
-                    m instanceof THREE.MeshPhysicalMaterial) &&
-                  (m.transparent || m.opacity < 0.95)
-              );
-              node.castShadow = !isTransparent;
-              node.receiveShadow = true;
-
-              // Enhance glass/ice material rendering in WebGL
-              for (const m of mats) {
-                if (
-                  (m instanceof THREE.MeshStandardMaterial ||
-                    m instanceof THREE.MeshPhysicalMaterial) &&
-                  m.opacity < 0.95
-                ) {
-                  m.transparent = true;
-                  m.depthWrite = false;
-                }
-              }
-            }
-          });
-          scene.add(loadedRoot);
+          applyDioramaMaterials(gltf.scene);
+          scene.add(gltf.scene);
         })
         .catch((err) => {
-          console.error('Failed to load dessert_scene.glb:', err);
+          console.error('Failed to load cafe_table_diorama.glb:', err);
         });
 
       threeRef.current = { renderer, scene, camera };
 
-      // 8. Render Loop (60Hz / 120Hz)
+      // 6. Render Loop
       renderer.setAnimationLoop(() => {
         applyCameraFromState(camera, renderer, camRef.current);
         renderer.render(scene, camera);
       });
 
-      // 9. Responsive ResizeObserver
+      // 7. Responsive ResizeObserver
       const ro = new ResizeObserver((entries) => {
         const entry = entries[0];
         if (!entry) return;
@@ -283,8 +272,6 @@ export const DessertThreeScene = forwardRef<DessertThreeHandle, DessertThreeScen
             mats.forEach((m) => m.dispose());
           }
         });
-        woodTex.dispose();
-        cafeBgTex.dispose();
         envRT.dispose();
         pmrem.dispose();
         renderer.dispose();

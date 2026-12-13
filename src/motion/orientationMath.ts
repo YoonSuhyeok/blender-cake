@@ -146,18 +146,25 @@ export function quatFromDeviceOrientation(
 export function quatToCameraAngles(q: Quat): {
   pitchDeg: number;
   yawDeg: number;
+  rollDeg: number;
   fx: number;
   fy: number;
   fz: number;
 } {
   const { x: qx, y: qy, z: qz, w: qw } = q;
+  // Local -Z forward vector in world space
   const fx = -2 * (qx * qz + qw * qy);
   const fy = -2 * (qy * qz - qw * qx);
   const fz = -(1 - 2 * (qx * qx + qy * qy));
 
+  // Local +X right vector Y-component & Local +Y up vector Y-component for true gimbal-free roll
+  const rightY = 2 * (qx * qy + qw * qz);
+  const upY = 1 - 2 * (qx * qx + qz * qz);
+
   const pitchDeg = Math.asin(clamp(fy, -1, 1)) * RAD2DEG;
   const yawDeg = Math.atan2(-fx, -fz) * RAD2DEG;
-  return { pitchDeg, yawDeg, fx, fy, fz };
+  const rollDeg = Math.atan2(rightY, upY) * RAD2DEG;
+  return { pitchDeg, yawDeg, rollDeg, fx, fy, fz };
 }
 
 export function getScreenOrientationAngle(): number {

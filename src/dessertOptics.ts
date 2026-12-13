@@ -14,27 +14,39 @@ export interface DessertCameraState {
   exposure: number;
   /** Aperture f-stop */
   aperture: ApertureValue;
+  /** Horizontal orbit angle around cake in degrees (-45 ~ +45) */
+  azimuthDeg: number;
+  /** Framing pan offset in meters for Rule-of-Thirds placement */
+  panOffset: { x: number; y: number };
   /** Optional free pitch offset in degrees (used in 3D spatial tracking for 1:1 wrist tilt sync) */
   tiltOffsetDeg?: number;
 }
 
 export const DESSERT_LIMITS = {
-  minDist: 24,
-  maxDist: 92,
-  minAngle: 14,
-  maxAngle: 85,
+  minDist: 35,
+  maxDist: 160,
+  minAngle: 10,
+  maxAngle: 88,
   minOffsetX: -20,
   maxOffsetX: 20,
+  minAzimuth: -80,
+  maxAzimuth: 80,
+  minPanX: -0.35,
+  maxPanX: 0.35,
+  minPanY: -0.22,
+  maxPanY: 0.22,
 };
 
 /** Stage 1 Before state: typical beginner mistake (close 1x, steep 68°, flat lighting, clutter visible) */
 export const STAGE1_INITIAL_DESSERT: DessertCameraState = {
-  distanceCm: 34,
+  distanceCm: 42,
   angleDeg: 68,
   offsetXCm: 0,
   zoom: 1,
-  exposure: -0.3,
+  exposure: 0,
   aperture: 11,
+  azimuthDeg: 0,
+  panOffset: { x: 0, y: 0 },
 };
 
 const BASE_HFOV_1X_DEG = 68;

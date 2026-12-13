@@ -16,6 +16,8 @@ export interface GyroReading {
   dessertAngleDeg: number;
   /** Portrait pitch tilt in degrees (-22° down ~ +22° up) */
   portraitTiltDeg: number;
+  /** Camera roll angle in degrees (-30° ~ +30°) */
+  rollDeg: number;
   /** Normalized lateral pan (-1 ~ +1) from turning phone left/right */
   panNorm: number;
 }
@@ -97,6 +99,7 @@ export function useGyroCamera({ enabled, onReading }: UseGyroCameraOptions) {
 
     const pitchFilter = new OneEuroFilter(1.4, 0.08, 1.0);
     const yawFilter = new OneEuroFilter(1.4, 0.08, 1.0);
+    const rollFilter = new OneEuroFilter(1.4, 0.08, 1.0);
 
     const fallbackTimer = window.setTimeout(() => {
       if (!receivedAny) {
@@ -153,7 +156,7 @@ export function useGyroCamera({ enabled, onReading }: UseGyroCameraOptions) {
         }
       }
 
-      const { pitchDeg, yawDeg } = quatToCameraAngles(currentQuatRef.current);
+      const { pitchDeg, yawDeg, rollDeg } = quatToCameraAngles(currentQuatRef.current);
 
       if (zeroYawRef.current === null) {
         zeroYawRef.current = yawDeg;
@@ -162,6 +165,7 @@ export function useGyroCamera({ enabled, onReading }: UseGyroCameraOptions) {
       const dYaw = shortestAngleDeltaDeg(yawDeg, zeroYawRef.current);
       const smoothPitch = pitchFilter.filter(pitchDeg, dt);
       const smoothYaw = yawFilter.filter(dYaw, dt);
+      const smoothRoll = rollFilter.filter(rollDeg, dt);
 
       // Map gimbal-lock-free camera pitch:
       // Looking straight down (-90°) -> 85° flatlay, -45° -> 45° dessert angle, horizon (0°) -> 14°
@@ -174,6 +178,7 @@ export function useGyroCamera({ enabled, onReading }: UseGyroCameraOptions) {
       onReadingRef.current({
         dessertAngleDeg,
         portraitTiltDeg,
+        rollDeg: clamp(smoothRoll, -30, 30),
         panNorm,
       });
     };

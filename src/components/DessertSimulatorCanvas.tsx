@@ -15,31 +15,15 @@ interface DessertSimulatorCanvasProps {
 const SIM_W = 400;
 const SIM_H = 210;
 
-// Side-view orbit pivot (cake center on table)
-const SIDE_PIVOT_X = 278;
-const SIDE_TABLE_Y = 176;
-const SIDE_PX_PER_CM = 2.05;
+// Side-view orbit pivot (cake center on table) — scaled for 35cm ~ 160cm range
+const SIDE_PIVOT_X = 290;
+const SIDE_TABLE_Y = 178;
+const SIDE_PX_PER_CM = 1.02;
 
-// Top-view coordinates
+// Top-view polar orbit coordinates around cake center (supports ±80° azimuth + 35..160cm distance)
 const TOP_CX = SIM_W / 2;
 const TOP_CAKE_Y = 74;
-const TOP_CAM_MIN_Y = 102; // 24cm
-const TOP_CAM_MAX_Y = 196; // 92cm
-const TOP_PX_PER_CM_X = 5.2;
-
-function distToTopY(d: number): number {
-  const t = (d - DESSERT_LIMITS.minDist) / (DESSERT_LIMITS.maxDist - DESSERT_LIMITS.minDist);
-  return TOP_CAM_MIN_Y + t * (TOP_CAM_MAX_Y - TOP_CAM_MIN_Y);
-}
-
-function topYToDist(y: number): number {
-  const t = (y - TOP_CAM_MIN_Y) / (TOP_CAM_MAX_Y - TOP_CAM_MIN_Y);
-  return clamp(
-    DESSERT_LIMITS.minDist + t * (DESSERT_LIMITS.maxDist - DESSERT_LIMITS.minDist),
-    DESSERT_LIMITS.minDist,
-    DESSERT_LIMITS.maxDist
-  );
-}
+const TOP_PX_PER_CM = 0.78;
 
 export const DessertSimulatorCanvas: React.FC<DessertSimulatorCanvasProps> = ({
   cam,
@@ -79,15 +63,20 @@ export const DessertSimulatorCanvas: React.FC<DessertSimulatorCanvasProps> = ({
         angleDeg: Math.round(angleDeg),
       });
     } else {
-      const distCm = Math.round(topYToDist(y));
-      const offsetXCm = Number(
-        clamp(
-          (x - TOP_CX) / TOP_PX_PER_CM_X,
-          DESSERT_LIMITS.minOffsetX,
-          DESSERT_LIMITS.maxOffsetX
-        ).toFixed(1)
+      // Polar drag around cake center in Top-View -> updates BOTH distanceCm and azimuthDeg!
+      const dx = x - TOP_CX;
+      const dy = Math.max(8, y - TOP_CAKE_Y);
+      const distCm = clamp(
+        Math.hypot(dx, dy) / TOP_PX_PER_CM,
+        DESSERT_LIMITS.minDist,
+        DESSERT_LIMITS.maxDist
       );
-      onChange({ distanceCm: distCm, offsetXCm });
+      const azDeg = clamp(
+        (Math.atan2(dx, dy) * 180) / Math.PI,
+        DESSERT_LIMITS.minAzimuth,
+        DESSERT_LIMITS.maxAzimuth
+      );
+      onChange({ distanceCm: Math.round(distCm), azimuthDeg: Math.round(azDeg), offsetXCm: 0 });
     }
   };
 
@@ -134,12 +123,18 @@ export const DessertSimulatorCanvas: React.FC<DessertSimulatorCanvasProps> = ({
   const axisEndX = sideCamX + Math.cos(aimAngle) * rayLen;
   const axisEndY = sideCamY + Math.sin(aimAngle) * rayLen;
 
-  // Top-view camera & FOV cone
-  const topCamX = TOP_CX + cam.offsetXCm * TOP_PX_PER_CM_X;
-  const topCamY = distToTopY(cam.distanceCm);
+  // Top-view polar camera position & FOV cone aimed at cake center (synced with 3D azimuthDeg!)
+  const azRad = ((cam.azimuthDeg ?? 0) * Math.PI) / 180;
+  const topR = cam.distanceCm * TOP_PX_PER_CM;
+  const topCamX = TOP_CX + Math.sin(azRad) * topR;
+  const topCamY = TOP_CAKE_Y + Math.cos(azRad) * topR;
   const hFov = getHFovRad(cam.zoom);
-  const topConeH = topCamY - 24;
-  const topHalfSpan = Math.tan(hFov / 2) * topConeH;
+  const topAimAngle = Math.atan2(TOP_CAKE_Y - topCamY, TOP_CX - topCamX);
+  const topRayLen = 210;
+  const topRay1X = topCamX + Math.cos(topAimAngle - hFov / 2) * topRayLen;
+  const topRay1Y = topCamY + Math.sin(topAimAngle - hFov / 2) * topRayLen;
+  const topRay2X = topCamX + Math.cos(topAimAngle + hFov / 2) * topRayLen;
+  const topRay2Y = topCamY + Math.sin(topAimAngle + hFov / 2) * topRayLen;
 
   // 45° sweet spot arc helper in Side-View (radius 130px)
   const sweetR = 130;
@@ -182,8 +177,8 @@ export const DessertSimulatorCanvas: React.FC<DessertSimulatorCanvasProps> = ({
         {viewMode === 'side' ? (
           /* ================= SIDE VIEW (각도 & 거리 조작) ================= */
           <g>
-            {/* Distance guide arcs (40cm, 65cm, 90cm) */}
-            {[40, 65, 90].map((cm) => {
+            {/* Distance guide arcs (50cm, 100cm, 150cm) */}
+            {[50, 100, 150].map((cm) => {
               const r = cm * SIDE_PX_PER_CM;
               return (
                 <path
@@ -400,16 +395,16 @@ export const DessertSimulatorCanvas: React.FC<DessertSimulatorCanvasProps> = ({
             <circle cx={TOP_CX + 66} cy={48} r={9} fill="#92400e" stroke="#fbbf24" strokeWidth={1.1} />
             <text x={TOP_CX + 66} y={35} textAnchor="middle" fill="#fde68a" fontSize={7.5}>라떼</text>
 
-            {/* FOV Cone */}
+            {/* FOV Cone (rotates smoothly with azimuthDeg!) */}
             <polygon
-              points={`${topCamX},${topCamY} ${topCamX - topHalfSpan},24 ${topCamX + topHalfSpan},24`}
+              points={`${topCamX},${topCamY} ${topRay1X},${topRay1Y} ${topRay2X},${topRay2Y}`}
               fill="url(#ds-fov-grad)"
             />
             <line
               x1={topCamX}
               y1={topCamY}
-              x2={topCamX - topHalfSpan}
-              y2={24}
+              x2={topRay1X}
+              y2={topRay1Y}
               stroke="#38bdf8"
               strokeWidth={1.3}
               strokeOpacity={0.8}
@@ -417,8 +412,8 @@ export const DessertSimulatorCanvas: React.FC<DessertSimulatorCanvasProps> = ({
             <line
               x1={topCamX}
               y1={topCamY}
-              x2={topCamX + topHalfSpan}
-              y2={24}
+              x2={topRay2X}
+              y2={topRay2Y}
               stroke="#38bdf8"
               strokeWidth={1.3}
               strokeOpacity={0.8}
@@ -434,8 +429,8 @@ export const DessertSimulatorCanvas: React.FC<DessertSimulatorCanvasProps> = ({
               </text>
             </g>
 
-            {/* Draggable Camera */}
-            <g transform={`translate(${topCamX}, ${topCamY})`}>
+            {/* Draggable Camera (rotated toward cake!) */}
+            <g transform={`translate(${topCamX}, ${topCamY}) rotate(${-(cam.azimuthDeg ?? 0)})`}>
               <circle
                 cx={0}
                 cy={0}

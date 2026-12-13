@@ -5,6 +5,8 @@ import {
   Check,
   Compass,
   Crosshair,
+  Focus,
+  Grid3X3,
   MoveVertical,
   Sliders,
   Smartphone,
@@ -42,10 +44,23 @@ import { SimulatorCanvas } from './components/SimulatorCanvas';
 import { DessertSimulatorCanvas } from './components/DessertSimulatorCanvas';
 import { ResultModal } from './components/ResultModal';
 import { DessertResultModal } from './components/DessertResultModal';
+import {
+  COMPOSITION_CONFIG,
+  DepthCompositionHandle,
+  DepthCompositionViewfinder,
+} from './components/DepthCompositionViewfinder';
+import { CompositionResultModal } from './components/CompositionResultModal';
+import {
+  CAFE_STAGE_MISSION,
+  CompositionEvaluation,
+  CompositionState,
+  CompositionZoom,
+  evaluateComposition,
+} from './compositionScoring';
 import { GyroReading, useGyroCamera } from './hooks/useGyroCamera';
 import { useWebXRTracking, XRDeltaPose } from './hooks/useWebXRTracking';
 
-type StageKey = 'dessert1' | 'mission1' | 'mission2';
+type StageKey = 'dessert1' | 'depth25d' | 'mission1' | 'mission2';
 
 const STAGE_LIST: { key: StageKey; badge: string; title: string; objective: string; defaultView: ViewMode }[] = [
   {
@@ -53,6 +68,13 @@ const STAGE_LIST: { key: StageKey; badge: string; title: string; objective: stri
     badge: 'Stage 1',
     title: '카페 디저트샷',
     objective: '2x 배율 + 45° 각도로 케이크와 라떼를 감성있게 담으세요',
+    defaultView: 'side',
+  },
+  {
+    key: 'depth25d',
+    badge: '2.5D 구도',
+    title: '구도 잡기 미션',
+    objective: CAFE_STAGE_MISSION.title,
     defaultView: 'side',
   },
   {
@@ -78,6 +100,11 @@ const LIVE_COACH_TIPS: Record<StageKey, string[]> = {
     '① 디저트에서 50~70cm 살짝 떨어지고 2x(52mm)를 선택하세요.',
     '② 스마트폰을 테이블 기준 45° 각도로 기울여 케이크 단면을 살리세요.',
     '③ 화면을 탭해 케이크에 초점을 맞추고 셔터를 누르세요.',
+  ],
+  depth25d: [
+    '① 화면을 탭해 앞쪽 피사체 또는 뒤쪽 배경으로 초점을 옮겨보세요.',
+    '② 자이로를 켜고 폰을 좌우·상하로 살짝 기울여 2.5D 시차를 체감하세요.',
+    '③ 1x → 2x → 3x로 배율을 높이면 아웃포커싱이 더 깊어집니다.',
   ],
   mission1: [
     '① 피사체에서 3~5걸음 충분히 뒤로 물러나세요.',
@@ -106,6 +133,20 @@ export function App() {
   const [cam, setCam] = useState<CameraState>({ ...MISSIONS.mission1.initialState });
   const [result, setResult] = useState<EvaluationResult | null>(null);
 
+  // 2.5D Composition Mission state (starts deliberately tilted & cluttered)
+  const [compState, setCompState] = useState<CompositionState>({
+    ...CAFE_STAGE_MISSION.initialState,
+  });
+  const [compEvaluation, setCompEvaluation] = useState<CompositionEvaluation | null>(null);
+  const compViewfinderRef = useRef<DepthCompositionHandle | null>(null);
+  const compGyroOriginRef = useRef<{
+    pitch0: number;
+    roll0: number;
+    basePanX: number;
+    basePanY: number;
+    baseRoll: number;
+  } | null>(null);
+
   const [showGrid, setShowGrid] = useState<boolean>(true);
   const [bgStyle, setBgStyle] = useState<BackgroundStyle>('photo');
   const [shutterFlashing, setShutterFlashing] = useState<boolean>(false);
@@ -120,7 +161,12 @@ export function App() {
   const xrBaseStreetRef = useRef<CameraState>({ ...MISSIONS.mission1.initialState });
 
   const isDessertStage = activeStage === 'dessert1';
-  const currentZoom: ZoomLevel = isDessertStage ? dessertCam.zoom : cam.zoom;
+  const isDepthStage = activeStage === 'depth25d';
+  const currentZoom: ZoomLevel = isDessertStage
+    ? dessertCam.zoom
+    : isDepthStage
+      ? compState.zoom
+      : cam.zoom;
   const currentExposure: number = isDessertStage ? dessertCam.exposure : cam.exposure;
 
   const handleXRPose = useCallback(
@@ -206,7 +252,38 @@ export function App() {
 
   const handleGyroReading = useCallback(
     (reading: GyroReading) => {
-      if (isDessertStage) {
+      if (isDepthStage) {
+        if (!compGyroOriginRef.current) {
+          compGyroOriginRef.current = {
+            pitch0: reading.portraitTiltDeg,
+            roll0: reading.rollDeg,
+            basePanX: compState.panX,
+            basePanY: compState.panY,
+            baseRoll: compState.rollDeg,
+          };
+        }
+        const o = compGyroOriginRef.current;
+        const dPitch = reading.portraitTiltDeg - o.pitch0;
+        const dRoll = reading.rollDeg - o.roll0;
+        setCompState((prev) => ({
+          ...prev,
+          panX: clamp(
+            o.basePanX + reading.panNorm * 0.28,
+            -COMPOSITION_CONFIG.panLimit,
+            COMPOSITION_CONFIG.panLimit
+          ),
+          panY: clamp(
+            o.basePanY + (dPitch / 22) * 0.25,
+            -COMPOSITION_CONFIG.panLimit,
+            COMPOSITION_CONFIG.panLimit
+          ),
+          rollDeg: clamp(
+            o.baseRoll + dRoll,
+            -COMPOSITION_CONFIG.rollLimit,
+            COMPOSITION_CONFIG.rollLimit
+          ),
+        }));
+      } else if (isDessertStage) {
         setDessertCam((prev) => ({
           ...prev,
           angleDeg: reading.dessertAngleDeg,
@@ -220,17 +297,22 @@ export function App() {
         }));
       }
     },
-    [isDessertStage]
+    [compState.panX, compState.panY, compState.rollDeg, isDepthStage, isDessertStage]
   );
 
   const {
     status: gyroStatus,
-    recenter: recenterGyro,
+    recenter: recenterGyroRaw,
     requestPermissionIfNeeded,
   } = useGyroCamera({
     enabled: gyroEnabled && cameraMode === 'sim',
     onReading: handleGyroReading,
   });
+
+  const recenterGyro = useCallback(() => {
+    compGyroOriginRef.current = null;
+    recenterGyroRaw();
+  }, [recenterGyroRaw]);
 
   const handleToggleGyro = useCallback(async () => {
     if (gyroEnabled) {
@@ -258,6 +340,10 @@ export function App() {
         const init = { ...STAGE1_INITIAL_DESSERT };
         setDessertCam(init);
         xrBaseDessertRef.current = init;
+      } else if (stage === 'depth25d') {
+        compGyroOriginRef.current = null;
+        setCompState({ ...CAFE_STAGE_MISSION.initialState });
+        setCompEvaluation(null);
       } else {
         const init = { ...MISSIONS[stage].initialState };
         setCam(init);
@@ -282,11 +368,14 @@ export function App() {
     (zoom: ZoomLevel) => {
       if (isDessertStage) {
         setDessertCam((prev) => ({ ...prev, zoom }));
+      } else if (isDepthStage) {
+        const validCompZoom: CompositionZoom = zoom <= 1 ? 1 : zoom === 2 ? 2 : 3;
+        setCompState((prev) => ({ ...prev, zoom: validCompZoom }));
       } else {
         setCam((prev) => ({ ...prev, zoom }));
       }
     },
-    [isDessertStage]
+    [isDepthStage, isDessertStage]
   );
 
   const handleExposure = useCallback(
@@ -305,6 +394,10 @@ export function App() {
       const init = { ...STAGE1_INITIAL_DESSERT };
       setDessertCam(init);
       xrBaseDessertRef.current = init;
+    } else if (isDepthStage) {
+      compGyroOriginRef.current = null;
+      setCompState({ ...CAFE_STAGE_MISSION.initialState });
+      setCompEvaluation(null);
     } else {
       const init = { ...MISSIONS[activeStage as MissionId].initialState };
       setCam(init);
@@ -313,7 +406,7 @@ export function App() {
     if (isXRActive) {
       recenterXR();
     }
-  }, [activeStage, isDessertStage, isXRActive, recenterXR]);
+  }, [activeStage, isDepthStage, isDessertStage, isXRActive, recenterXR]);
 
   const handleCycleBgStyle = useCallback(() => {
     setBgStyle((prev) => BG_ORDER[(BG_ORDER.indexOf(prev) + 1) % BG_ORDER.length]);
@@ -376,6 +469,26 @@ export function App() {
       return;
     }
 
+    if (isDepthStage) {
+      const snapshotUrl = compViewfinderRef.current?.captureSnapshot() ?? undefined;
+      const aspects = compViewfinderRef.current?.getAspects() ?? {
+        canvasAspect: 4 / 3,
+        imageAspect: 16 / 9,
+      };
+      const evaluated = evaluateComposition(
+        compState,
+        CAFE_STAGE_MISSION,
+        aspects.canvasAspect,
+        aspects.imageAspect,
+        COMPOSITION_CONFIG.overscan
+      );
+      if (evaluated.passed) {
+        setClearedStages((prev) => ({ ...prev, depth25d: true }));
+      }
+      window.setTimeout(() => setCompEvaluation({ ...evaluated, snapshotUrl }), 120);
+      return;
+    }
+
     const missionId = activeStage as MissionId;
     const evaluated = evaluateShot(missionId, cam);
     if (evaluated.passed) {
@@ -405,6 +518,45 @@ export function App() {
               activeMission={isDessertStage ? 'mission1' : (activeStage as MissionId)}
               shutterFlashing={shutterFlashing}
             />
+          ) : isDepthStage ? (
+            <div className="relative w-full h-full">
+              <DepthCompositionViewfinder
+                ref={compViewfinderRef}
+                imageUrl={CAFE_STAGE_MISSION.imageUrl}
+                fallbackImageUrl={CAFE_STAGE_MISSION.fallbackImageUrl}
+                depthUrl={CAFE_STAGE_MISSION.depthUrl}
+                state={compState}
+                onChange={(patch) => setCompState((prev) => ({ ...prev, ...patch }))}
+                showGrid={showGrid}
+                shutterFlashing={shutterFlashing}
+                className="w-full h-full"
+              />
+              {/* Top Overlay Bar for 2.5D Composition Mission */}
+              <div className="pointer-events-none absolute top-0 inset-x-0 flex items-center justify-between px-2.5 py-2 bg-gradient-to-b from-black/75 via-black/35 to-transparent">
+                <div className="flex items-center gap-1.5">
+                  <span className="px-2 py-0.5 rounded-full bg-amber-400/20 border border-amber-400/40 text-amber-300 text-[11px] font-semibold">
+                    {compState.zoom}x · 2.5D 구도
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-black/65 text-sky-300 text-[10px] font-mono">
+                    AF {compState.focusDepth.toFixed(2)}
+                  </span>
+                </div>
+                <div className="pointer-events-auto flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowGrid((g) => !g)}
+                    aria-label="3분할 그리드 토글"
+                    className={`p-1.5 rounded-full border transition-colors ${
+                      showGrid
+                        ? 'bg-amber-400/20 border-amber-400/50 text-amber-300'
+                        : 'bg-zinc-900/70 border-zinc-700/60 text-zinc-400'
+                    }`}
+                  >
+                    <Grid3X3 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
           ) : isDessertStage ? (
             <DessertVirtualViewfinder
               ref={dessertThreeRef}
@@ -598,7 +750,98 @@ export function App() {
 
           {/* Middle Workspace */}
           {cameraMode === 'sim' ? (
-            isDessertStage ? (
+            isDepthStage ? (
+              /* 2.5D Composition Mission Controls (Roll, Focus, Recenter, Dev Hint) */
+              <div className="flex-1 min-h-0 flex flex-col justify-between gap-2 rounded-xl border border-sky-500/25 bg-[#060d18] p-3 overflow-y-auto">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                    <Focus className="w-3.5 h-3.5" />
+                    구도 4박자 체크
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={recenterGyro}
+                      className="px-2 py-0.5 rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-emerald-300 text-[10px] font-semibold flex items-center gap-1"
+                    >
+                      <Crosshair className="w-3 h-3" />
+                      영점 맞추기
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleReset}
+                      className="px-2 py-0.5 rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300 text-[10px] font-semibold"
+                    >
+                      초기화
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live Roll Level Slider */}
+                <div className="px-3 py-2 rounded-lg bg-zinc-900/90 border border-emerald-500/25 space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-zinc-300 font-semibold">수평 조절 (Roll)</span>
+                    <span
+                      className={`font-mono font-bold ${
+                        Math.abs(compState.rollDeg) <= COMPOSITION_CONFIG.levelToleranceDeg
+                          ? 'text-emerald-400'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      {compState.rollDeg > 0
+                        ? `+${compState.rollDeg.toFixed(1)}°`
+                        : `${compState.rollDeg.toFixed(1)}°`}
+                      {Math.abs(compState.rollDeg) <= COMPOSITION_CONFIG.levelToleranceDeg
+                        ? ' · 수평!'
+                        : ''}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="cam-slider w-full"
+                    min={-COMPOSITION_CONFIG.rollLimit}
+                    max={COMPOSITION_CONFIG.rollLimit}
+                    step={0.5}
+                    value={compState.rollDeg}
+                    onChange={(e) =>
+                      setCompState((prev) => ({
+                        ...prev,
+                        rollDeg: parseFloat(e.target.value),
+                      }))
+                    }
+                  />
+                </div>
+
+                {/* Focus Depth Slider (synced with Tap-to-Focus) */}
+                <div className="px-3 py-2 rounded-lg bg-zinc-900/90 border border-amber-400/25 space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-zinc-300 font-semibold">초점 깊이 (화면 탭 AF)</span>
+                    <span className="font-mono text-amber-300 font-bold">
+                      {compState.focusDepth.toFixed(2)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="cam-slider w-full"
+                    min={0.05}
+                    max={0.95}
+                    step={0.01}
+                    value={compState.focusDepth}
+                    onChange={(e) =>
+                      setCompState((prev) => ({
+                        ...prev,
+                        focusDepth: parseFloat(e.target.value),
+                      }))
+                    }
+                  />
+                </div>
+
+                <p className="text-[10px] text-zinc-400 leading-snug">
+                  드래그로 3분할 배치 · 수평 0° 맞추기 · 2x/3x 줌 · 피사체 탭(AF) 후 셔터!{' '}
+                  <span className="text-sky-400/80">(Dev: Shift+클릭으로 UV/깊이 추출)</span>
+                </p>
+              </div>
+            ) : isDessertStage ? (
               <div className="flex-1 min-h-0">
                 <DessertSimulatorCanvas
                   cam={dessertCam}
@@ -769,6 +1012,18 @@ export function App() {
           </div>
         </section>
       </div>
+
+      {/* 2.5D Composition Mission Scoring Modal */}
+      {compEvaluation && (
+        <CompositionResultModal
+          evaluation={compEvaluation}
+          onClose={() => setCompEvaluation(null)}
+          onRetry={() => {
+            setCompEvaluation(null);
+            handleReset();
+          }}
+        />
+      )}
 
       {/* Stage 1 Dessert Instagram Feed Clear Modal */}
       {dessertResult && (
